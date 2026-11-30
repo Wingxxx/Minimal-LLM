@@ -1110,6 +1110,10 @@ data: [DONE]
 
 **`GET /health`** → `{"status": "ok", "model": "<档路径>", "ctx_len": 128}`
 
+**`GET /`** → 浏览器试玩页（`text/html`，2026-11-25 增补）：起句框、诗体/续写数/温度、
+句长约束与流式开关，页面内直接 `fetch` 调 `/v1/completions`，无需命令行。
+对应用例 `test_server_index_page`。
+
 #### 6.3 边界与错误处理（严守「响亮失败」，严禁静默降级）
 
 | 情形 | 处理 |

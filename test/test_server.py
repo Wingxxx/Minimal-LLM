@@ -363,6 +363,21 @@ def test_server_routes_and_non_stream():
     print("Server routes + non-stream PASS port=", port)
 
 
+def test_server_index_page():
+    """GET / 返回浏览器试玩页：text/html，含输入框与 /v1/completions 调用"""
+    srv, engine, port = create_server(_StubModel(), _STOI, _ITOS, ctx_len=_CTX, port=0)
+    try:
+        with urllib.request.urlopen(f"http://127.0.0.1:{port}/", timeout=10) as resp:
+            assert resp.status == 200, resp.status
+            assert resp.headers.get_content_type() == "text/html", \
+                resp.headers.get("Content-Type")
+            html = resp.read().decode("utf-8")
+        assert "<textarea" in html and "/v1/completions" in html, "试玩页缺输入框或接口地址"
+    finally:
+        srv.shutdown(); engine.stop(); srv.server_close()
+    print("Server index page PASS")
+
+
 # ---------- Step 5B：流式 SSE + 取消协议 ----------
 
 def _sse_events(text):
@@ -660,6 +675,7 @@ if __name__ == "__main__":
     test_validate_top_k_top_p_normalized()
     test_enforce_meter_wiring_holds_line_len()
     test_server_routes_and_non_stream()
+    test_server_index_page()
     test_server_stream_sse_events(); test_server_stream_client_abort_survives()
     test_real_archive_matches_arch()
     test_real_generate_non_stream_and_stream()

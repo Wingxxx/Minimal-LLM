@@ -298,6 +298,9 @@ Get-ChildItem test -Filter "test_*.py" | ForEach-Object {
 python server.py --model model-gelv-m3.npz --host 127.0.0.1 --port 8000
 ```
 
+启动后**直接用浏览器打开 <http://127.0.0.1:8000/>** 即为试玩页（无需 ConEmu/curl）：
+填起句、选诗体、勾「句长约束」与「流式」，点「生成」即可。
+
 参数：`--model` 权重档路径（默认 `model-gelv-m3.npz`）、`--host`（默认 `127.0.0.1`）、
 `--port`（默认 `8000`）、`--timeout` 单请求等待上限秒数（默认 `60`）、
 `--cap` `/stats` 环形缓冲容量（默认 `200`）。
@@ -308,6 +311,7 @@ python server.py --model model-gelv-m3.npz --host 127.0.0.1 --port 8000
 
 | 方法 | 路径 | 说明 |
 | --- | --- | --- |
+| GET | `/` | 浏览器试玩页：起句框、诗体/续写数/温度、句长约束、流式开关，开箱即用 |
 | GET | `/health` | `{"status":"ok","model":...,"ctx_len":128}` |
 | GET | `/stats` | `{"count","avg_ms","p50_ms","p99_ms"}`；无请求时返回 `{}`（不编造数字） |
 | POST | `/v1/completions` | 生成：非流式 JSON，或 `stream: true` 走 SSE |

@@ -272,6 +272,123 @@ def load_serving_model(path):
     return model, stoi, itos
 
 
+_INDEX_HTML = r"""<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>极简 LLM 试玩台</title>
+<style>
+  :root { --bg:#0f1115; --card:#171a21; --line:#262b36; --fg:#e6e8ee; --dim:#9aa3b2; --accent:#5b8cff; }
+  * { box-sizing: border-box; }
+  body { margin:0; min-height:100vh; background:var(--bg); color:var(--fg);
+         font:15px/1.7 "Microsoft YaHei", system-ui, sans-serif;
+         display:flex; justify-content:center; padding:32px 16px; }
+  .card { width:min(780px,100%); background:var(--card); border:1px solid var(--line);
+          border-radius:14px; padding:24px; }
+  h1 { margin:0 0 4px; font-size:20px; }
+  .hint { color:var(--dim); font-size:13px; margin-bottom:16px; }
+  textarea { width:100%; height:84px; resize:vertical; padding:10px 12px; border-radius:10px;
+             border:1px solid var(--line); background:#0d0f14; color:var(--fg); font:inherit; }
+  .row { display:flex; flex-wrap:wrap; gap:14px; align-items:center; margin-top:14px; }
+  label { color:var(--dim); font-size:13px; }
+  select, input[type=number] { background:#0d0f14; color:var(--fg); border:1px solid var(--line);
+             border-radius:8px; padding:6px 8px; font:inherit; }
+  input[type=number] { width:76px; }
+  input[type=range] { width:110px; vertical-align:middle; }
+  button { margin-left:auto; padding:9px 24px; border:0; border-radius:9px; background:var(--accent);
+           color:#fff; font:inherit; font-weight:600; cursor:pointer; }
+  button:disabled { opacity:.55; cursor:wait; }
+  pre { margin:16px 0 0; padding:14px 16px; min-height:96px; white-space:pre-wrap;
+        word-break:break-all; background:#0d0f14; border:1px solid var(--line);
+        border-radius:10px; font:inherit; }
+  .meta { color:var(--dim); font-size:12px; margin-top:8px; min-height:18px; }
+</style>
+</head>
+<body>
+<div class="card">
+  <h1>极简 LLM 试玩台</h1>
+  <div class="hint">起句可含诗体标签（如 &lt;五绝&gt;）；句长约束会强制每半句五/七字并以逗号、句号收尾。</div>
+  <textarea id="p">床前明月光</textarea>
+  <div class="row">
+    <label>诗体
+      <select id="s">
+        <option value="">不指定</option><option>五绝</option><option>七绝</option>
+        <option>五律</option><option>七律</option><option>杂言</option>
+      </select>
+    </label>
+    <label>续写 <input id="n" type="number" value="40" min="1" max="120"></label>
+    <label>温度 <input id="t" type="range" min="0.1" max="1.5" step="0.1" value="0.8"><span id="tv">0.8</span></label>
+    <label><input id="m" type="checkbox"> 句长约束</label>
+    <label><input id="st" type="checkbox" checked> 流式</label>
+    <button id="go">生成</button>
+  </div>
+  <pre id="out"></pre>
+  <div class="meta" id="meta"></div>
+</div>
+<script>
+const $ = id => document.getElementById(id);
+$('t').addEventListener('input', () => { $('tv').textContent = $('t').value; });
+$('p').addEventListener('keydown', e => { if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); run(); } });
+$('go').addEventListener('click', run);
+
+async function run() {
+  const body = {
+    prompt: $('p').value,
+    max_tokens: +$('n').value,
+    temperature: +$('t').value,
+    stream: $('st').checked
+  };
+  if ($('s').value) body.style = $('s').value;
+  if ($('m').checked) body.enforce_meter = true;
+
+  $('out').textContent = body.prompt;
+  $('meta').textContent = '生成中…';
+  $('go').disabled = true;
+  const t0 = performance.now();
+  try {
+    const resp = await fetch('/v1/completions', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body)
+    });
+    if (!body.stream) {
+      const d = await resp.json();
+      if (!resp.ok) { $('out').textContent = '错误：' + (d.detail || d.error); return; }
+      $('out').textContent = body.prompt + d.text;
+      $('meta').textContent = 'tokens ' + d.tokens + ' · 排队 ' + d.queued_ms + 'ms · 推理 ' + d.elapsed_ms + 'ms';
+      return;
+    }
+    const reader = resp.body.getReader();
+    const dec = new TextDecoder();
+    let buf = '';
+    while (true) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      buf += dec.decode(value, { stream: true });
+      let i;
+      while ((i = buf.indexOf('\n\n')) >= 0) {
+        const line = buf.slice(0, i).trim();
+        buf = buf.slice(i + 2);
+        if (!line.startsWith('data:')) continue;
+        const payload = line.slice(5).trim();
+        if (payload === '[DONE]') continue;
+        const ev = JSON.parse(payload);
+        if (ev.token) $('out').textContent += ev.token;
+        else if (ev.error) $('out').textContent += '\n[' + (ev.detail || ev.error) + ']';
+      }
+    }
+    $('meta').textContent = '流式结束 · 耗时 ' + (performance.now() - t0).toFixed(0) + 'ms';
+  } catch (e) {
+    $('out').textContent += '\n请求失败：' + e;
+  } finally {
+    $('go').disabled = false;
+  }
+}
+</script>
+</body>
+</html>
+"""
+
+
 class Handler(BaseHTTPRequestHandler):
     """HTTP 路由、参数校验、SSE 写回。
 
@@ -285,7 +402,9 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_GET(self):
         path = urlsplit(self.path).path
-        if path == "/stats":
+        if path == "/":
+            self._send_html(_INDEX_HTML)
+        elif path == "/stats":
             self._send_json(200, self.server.tracker.summary())
         elif path == "/health":
             self._send_json(200, {"status": "ok", "model": self.server.model_path,
@@ -401,6 +520,14 @@ class Handler(BaseHTTPRequestHandler):
         payload = json.dumps(obj, ensure_ascii=False).encode("utf-8")
         self.send_response(status)
         self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_header("Content-Length", str(len(payload)))
+        self.end_headers()
+        self.wfile.write(payload)
+
+    def _send_html(self, html):
+        payload = html.encode("utf-8")
+        self.send_response(200)
+        self.send_header("Content-Type", "text/html; charset=utf-8")
         self.send_header("Content-Length", str(len(payload)))
         self.end_headers()
         self.wfile.write(payload)
