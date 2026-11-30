@@ -205,7 +205,8 @@ def test_validate_defaults():
     assert p["max_tokens"] == 32 and p["temperature"] == 0.8, p
     assert p["top_k"] == 20 and p["top_p"] is None, p
     assert p["stream"] is False and p["enforce_meter"] is False
-    assert p["logits_processor"] is None and p["style"] is None
+    assert p["repetition_penalty"] == 1.1, p                 # 默认开 1.1（降重但不伤诗意）
+    assert p["logits_processor"] is not None and p["style"] is None
     print("validate defaults PASS")
 
 def test_validate_bad_json():
@@ -285,6 +286,58 @@ def test_validate_top_k_top_p_normalized():
     p, _ = validate_params(_body(top_k=-2), _STOI, 64)
     assert p["top_k"] is None, p
     print("validate top_k/top_p PASS")
+
+
+# ---------- S1：重复惩罚 ----------
+
+def test_repetition_processor_off_by_default():
+    """penalty=1.0 视为不启用：返回 None，旧请求的处理器链逐位不变"""
+    from server import make_repetition_processor
+    assert make_repetition_processor(1.0) is None
+    print("repetition off PASS")
+
+def test_repetition_processor_penalizes_generated_only():
+    """只罚本次续写：正分除、负分乘；起句里的字一律不动"""
+    from server import make_repetition_processor
+    proc = make_repetition_processor(2.0)
+    logits = np.array([0.0, -4.0, 0.0, 2.0, 1.0])
+    # 首调：idx 只含起句（长 3），记起点且尚无可罚 token
+    out = proc(logits.copy(), np.asarray([[1, 2, 3]]))
+    assert np.array_equal(out, logits), out
+    # 二调：续写又出了 3。正分 /2；起句里的 1（负分）不罚；未见过的 4 不动
+    out = proc(logits.copy(), np.asarray([[1, 2, 3, 3]]))
+    assert out[3] == 1.0, out
+    assert out[1] == -4.0, out
+    assert out[4] == 1.0 and out[0] == 0.0, out
+    # 续写出现负分 token：负分 ×2（乘性惩罚把更负推向更不可能）
+    logits2 = np.array([0.0, -4.0, 0.0, -2.0, 1.0])
+    out2 = proc(logits2.copy(), np.asarray([[1, 2, 3, 3]]))
+    assert out2[3] == -4.0, out2
+    print("repetition generated-only PASS")
+
+def test_validate_repetition_penalty_default_and_bounds():
+    """字段契约：默认 1.1；0 / 负数 / 超上限 400；字符串走类型错误"""
+    p, err = validate_params(_body(), _STOI, 64)
+    assert err is None and p["repetition_penalty"] == 1.1, (err, p.get("repetition_penalty"))
+    p, err = validate_params(_body(repetition_penalty=1.0), _STOI, 64)
+    assert err is None and p["repetition_penalty"] == 1.0, (err, p)
+    for v in (0, -0.5, 3.5):
+        p, err = validate_params(_body(repetition_penalty=v), _STOI, 64)
+        assert p is None and err["status"] == 400, (v, err)
+        assert err["error"] == "invalid repetition_penalty", (v, err)
+    p, err = validate_params(_body(repetition_penalty="1.2"), _STOI, 64)
+    assert p is None and err["error"] == "invalid field type", err
+    print("validate repetition_penalty PASS")
+
+def test_repetition_processor_keeps_meter_mask():
+    """惩罚与句长约束串联：先罚后掩，被屏蔽的标点仍是 -inf，坏模型逼不出提前断句"""
+    p, err = validate_params(_body(prompt="床前明月光", max_tokens=6,
+                                   enforce_meter=True, repetition_penalty=1.5),
+                             _PSTOI, 16)
+    assert err is None, err
+    ids = _mini_generate(_PSTOI, p["prompt_ids"], 7, p["logits_processor"])
+    assert ids == [1, 2, 3, 4, 5, 6, 1, 1, 1, 1, 1, 7], ids
+    print("repetition + meter PASS")
 
 
 # ---------- Step 5C：enforce_meter 接线 ----------
@@ -673,6 +726,10 @@ if __name__ == "__main__":
     test_validate_prompt_filling_ctx(); test_validate_max_tokens_zero()
     test_validate_temperature_zero(); test_validate_ok_style_prefix(); test_validate_oov()
     test_validate_top_k_top_p_normalized()
+    test_repetition_processor_off_by_default()
+    test_repetition_processor_penalizes_generated_only()
+    test_validate_repetition_penalty_default_and_bounds()
+    test_repetition_processor_keeps_meter_mask()
     test_enforce_meter_wiring_holds_line_len()
     test_server_routes_and_non_stream()
     test_server_index_page()

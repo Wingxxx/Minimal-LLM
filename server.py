@@ -23,7 +23,7 @@ from urllib.parse import urlsplit
 
 import meter
 import train
-from model.backend import np as onp, as_numpy
+from model.backend import np as bnp, onp, as_numpy
 from model.gpt import GPT
 
 # 骨干常量（与权重档逐项匹配；测试按档内形状交叉校验，防常量漂移）
@@ -38,6 +38,7 @@ _FIELD_TYPES = {
     "temperature": (int, float),
     "top_k": (int,),
     "top_p": (int, float),
+    "repetition_penalty": (int, float),
     "stream": (bool,),
     "enforce_meter": (bool,),
 }
@@ -200,6 +201,11 @@ def validate_params(raw_body, stoi, ctx_len):
         return None, {"status": 400, "error": "invalid temperature"}
     top_k = body.get("top_k", 20)
     top_p = body.get("top_p")
+    repetition_penalty = body.get("repetition_penalty", 1.1)
+    if repetition_penalty is None:
+        repetition_penalty = 1.1
+    if not (0.0 < float(repetition_penalty) <= 3.0):
+        return None, {"status": 400, "error": "invalid repetition_penalty"}
 
     available = ctx_len - len(ids)
     if available < max_tokens:
@@ -207,11 +213,16 @@ def validate_params(raw_body, stoi, ctx_len):
                       "ctx_len": ctx_len, "max_tokens_available": max(available, 0)}
 
     enforce_meter = bool(body.get("enforce_meter", False))
-    processor = _meter_processor(stoi) if enforce_meter else None
-    if enforce_meter and processor is None:
-        # 词表缺句读 → 句长约束无法执行。响亮失败，严禁当作「无约束」照常生成。
-        return None, {"status": 500, "error": "meter constraint unavailable",
-                      "detail": "服务端词表缺少中文句读「，」「。」，无法执行句长约束"}
+    meter_proc = None
+    if enforce_meter:
+        meter_proc = _meter_processor(stoi)
+        if meter_proc is None:
+            # 词表缺句读 → 句长约束无法执行。响亮失败，严禁当作「无约束」照常生成。
+            return None, {"status": 500, "error": "meter constraint unavailable",
+                          "detail": "服务端词表缺少中文句读「，」「。」，无法执行句长约束"}
+    # 串联顺序有讲究：先重复惩罚、后句长约束——掩码必须最后落，-inf 位不被前序运算改动
+    processor = _compose_processors(make_repetition_processor(float(repetition_penalty)),
+                                    meter_proc)
 
     # OOV 计数：每个诗体 token 在文本占 4 字符、在 id 流只计 1 个，故补回 3 字符/个
     n_tag = sum(head.count(tok) for tok in train.SPECIAL_TOKENS if tok in stoi)
@@ -224,6 +235,7 @@ def validate_params(raw_body, stoi, ctx_len):
         "style": style,
         "max_tokens": int(max_tokens),
         "temperature": float(temperature),
+        "repetition_penalty": float(repetition_penalty),
         "top_k": None if (top_k is None or int(top_k) <= 0) else int(top_k),
         "top_p": None if top_p is None else float(top_p),
         "stream": bool(body.get("stream", False)),
@@ -252,6 +264,45 @@ def _meter_processor(stoi):
         punct_ids, stoi["，"], stoi["。"],
         non_hanzi_ids=[i for c, i in stoi.items() if not ("\u4e00" <= c <= "\u9fff")],
         newline_id=stoi.get("\n"))
+
+
+def make_repetition_processor(penalty):
+    """乘性重复惩罚处理器：`penalty == 1.0` 返回 None（调用方视同不启用，旧路径零开销）。
+
+    只罚**本次续写**已生成的 token：首次调用时把 idx 长度记为起点并冻结，
+    主人给的起句一个字都不罚（起句是给定条件，不该被降权）。
+    正分除以 penalty、负分乘以 penalty，两个方向都是「更不可能」。
+    """
+    if penalty == 1.0:
+        return None
+    state = {"start": None}
+
+    def processor(logits, idx):
+        if state["start"] is None:              # 首次调用：此刻 idx 只含起句，长度即起点
+            state["start"] = idx.shape[1]
+        uniq = bnp.unique(idx[0][state["start"]:])
+        if len(uniq) == 0:                       # 尚无续写 token：原样放行
+            return logits
+        out = logits.copy()
+        v = out[uniq]
+        out[uniq] = bnp.where(v > 0, v / penalty, v * penalty)
+        return out
+    return processor
+
+
+def _compose_processors(*procs):
+    """按给定顺序串联 logits 处理器；全为 None 时返回 None（不引入任何额外运算）。"""
+    live = [p for p in procs if p is not None]
+    if not live:
+        return None
+    if len(live) == 1:
+        return live[0]
+
+    def pipeline(logits, idx):
+        for p in live:
+            logits = p(logits, idx)
+        return logits
+    return pipeline
 
 
 def load_serving_model(path):
@@ -319,6 +370,7 @@ _INDEX_HTML = r"""<!doctype html>
     </label>
     <label>续写 <input id="n" type="number" value="40" min="1" max="120"></label>
     <label>温度 <input id="t" type="range" min="0.1" max="1.5" step="0.1" value="0.8"><span id="tv">0.8</span></label>
+    <label>重复惩罚 <input id="rp" type="range" min="1" max="1.5" step="0.05" value="1.1"><span id="rpv">1.1</span></label>
     <label><input id="m" type="checkbox"> 句长约束</label>
     <label><input id="st" type="checkbox" checked> 流式</label>
     <button id="go">生成</button>
@@ -329,6 +381,7 @@ _INDEX_HTML = r"""<!doctype html>
 <script>
 const $ = id => document.getElementById(id);
 $('t').addEventListener('input', () => { $('tv').textContent = $('t').value; });
+$('rp').addEventListener('input', () => { $('rpv').textContent = $('rp').value; });
 $('p').addEventListener('keydown', e => { if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); run(); } });
 $('go').addEventListener('click', run);
 
@@ -337,6 +390,7 @@ async function run() {
     prompt: $('p').value,
     max_tokens: +$('n').value,
     temperature: +$('t').value,
+    repetition_penalty: +$('rp').value,
     stream: $('st').checked
   };
   if ($('s').value) body.style = $('s').value;
