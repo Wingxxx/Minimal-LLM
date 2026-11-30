@@ -225,14 +225,17 @@ class GPT:
         m = flat.max(axis=-1, keepdims=True)
         lse = np.log(np.exp(flat - m).sum(axis=-1, keepdims=True)) + m
         log_probs = flat - lse
-        picked = log_probs[np.arange(len(tflat)), tflat]        # 各位置目标类别的 log 概率
+        # mask=0 位的标签可能越界（平仄 2=忽略位，而头仅 2 类）：索引前先钳到 0，
+        # 这些位置随后被 mflat 乘 0，既不贡献损失也不贡献梯度
+        safe = np.where(mflat > 0, tflat, 0)
+        picked = log_probs[np.arange(len(tflat)), safe]         # 各位置目标类别的 log 概率
         denom = mflat.sum()
-        safe = np.maximum(denom, 1e-12)                         # 全 0 掩码时防止 0/0 = NaN
-        loss = -(mflat * picked).sum() / safe                   # 分母 = Σmask
+        safe_denom = np.maximum(denom, 1e-12)                   # 全 0 掩码时防止 0/0 = NaN
+        loss = -(mflat * picked).sum() / safe_denom             # 分母 = Σmask
         # logits 梯度：(probs - one-hot)·mask/Σmask·λ（mask=0 位置梯度为 0）
         dflat = np.exp(log_probs)
-        dflat[np.arange(len(tflat)), tflat] -= 1
-        dflat *= (mflat / safe)[:, None]
+        dflat[np.arange(len(tflat)), safe] -= 1
+        dflat *= (mflat / safe_denom)[:, None]
         dflat *= lam
         return loss, dflat.reshape(*logits.shape)
 

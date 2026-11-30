@@ -82,7 +82,20 @@ def test_generate_should_stop_early():
     assert np.array_equal(base, base2), "should_stop=None 不得改变生成结果"
     print("generate should_stop PASS", seen)
 
+def test_masked_ce_ignores_out_of_range_masked_target():
+    """掩码为 0 的位置标签可越界（如平仄 2=忽略位），不得越界崩溃、不得影响损失与梯度"""
+    gpt = GPT(vocab_size=10, d_model=8, n_head=2, n_layer=1, ctx_len=4, use_tone=True)
+    logits = np.zeros((1, 3, 2))                 # 两类等概率：log p = -ln2
+    target = np.array([[0, 1, 2]])               # 末位 2 越界（平仄头仅 0/1 两类）
+    mask = np.array([[1, 1, 0]])                 # 且该位被掩掉，应完全不计
+    loss, dlogits = gpt._masked_ce(logits, target, mask, 0.3)
+    assert abs(float(loss) - np.log(2)) < 1e-6, f"被掩位不应贡献损失：{loss}"
+    assert dlogits.shape == (1, 3, 2), dlogits.shape
+    assert float(np.abs(dlogits[0, 2]).sum()) == 0.0, "被掩位梯度必须为 0"
+    print("masked_ce out-of-range masked target PASS", round(float(loss), 6))
+
 if __name__ == "__main__":
     test_gpt_loss_and_backward(); test_gpt_kv_cache(); test_save_load(); test_parameter_count()
     test_generate_on_token_callback(); test_generate_should_stop_early()
+    test_masked_ce_ignores_out_of_range_masked_target()
     print("ALL GPT TESTS PASS")
