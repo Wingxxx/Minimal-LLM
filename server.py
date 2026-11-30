@@ -480,10 +480,10 @@ _INDEX_HTML = r"""<!doctype html>
   <h1>极简 LLM 试玩台</h1>
   <div class="hint">起句可含诗体标签（如 &lt;五绝&gt;）；句长约束会强制每半句五/七字并以逗号、句号收尾。</div>
   <div class="row" id="presets">
-    <button class="chip" data-style="五绝" data-max="28">五绝</button>
-    <button class="chip" data-style="七绝" data-max="36">七绝</button>
-    <button class="chip" data-style="五律" data-max="54">五律</button>
-    <button class="chip" data-style="七律" data-max="70">七律</button>
+    <button class="chip" data-style="五绝" data-max="26">五绝</button>
+    <button class="chip" data-style="七绝" data-max="34">七绝</button>
+    <button class="chip" data-style="五律" data-max="52">五律</button>
+    <button class="chip" data-style="七律" data-max="68">七律</button>
     <button class="chip" data-style="" data-max="40">自由</button>
   </div>
   <textarea id="p">床前明月光</textarea>
@@ -532,10 +532,14 @@ $('best').addEventListener('change', () => {
   $('st').disabled = $('best').checked;        // 选优必等全部候选，流式只能是假流式
   if ($('best').checked) $('st').checked = false;
 });
+// 各体裁成篇 token 数（汉字 + 标点 + 换行）：起句已占多少就扣多少，避免诗尾多出残句
+const FULL_LEN = { '五绝': 26, '七绝': 34, '五律': 52, '七律': 68 };
 document.querySelectorAll('#presets button').forEach(b => b.addEventListener('click', () => {
-  $('s').value = b.dataset.style;            // 诗体一并锁句长与标签
-  $('n').value = b.dataset.max;              // 续写字数按体裁给足
-  if (b.dataset.style) $('m').checked = true;  // 有诗体即默认开句长约束
+  const st = b.dataset.style;
+  $('s').value = st;                           // 诗体一并锁句长与标签
+  const start = $('p').value.replace(/<[^>]*>/g, '');
+  $('n').value = st ? Math.max(1, FULL_LEN[st] - [...start].length) : 40;
+  if (st) $('m').checked = true;               // 有诗体即默认开句长约束
 }));
 
 let ac = null, cands = [], candIdx = 0, lastPrompt = '';

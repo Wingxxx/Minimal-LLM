@@ -386,7 +386,7 @@ def test_index_has_presets():
             html = resp.read().decode("utf-8")
     finally:
         srv.shutdown(); engine.stop(); srv.server_close()
-    for style, mx in (("五绝", "28"), ("七绝", "36"), ("五律", "54"), ("七律", "70")):
+    for style, mx in (("五绝", "26"), ("七绝", "34"), ("五律", "52"), ("七律", "68")):
         assert f'data-style="{style}"' in html and f'data-max="{mx}"' in html, (style, mx)
     assert 'data-style=""' in html, "缺「自由续写」预设"
     print("index presets PASS")
