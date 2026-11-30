@@ -406,8 +406,19 @@ def _score_candidate(text, pattern_len):
     return round(score, 6), detail
 
 
+def _candidate_key(c):
+    """选优排序键（配合 reverse=True，越大越靠前）。
+
+    先按「格律达标」分档：句长满 + 押韵满 记 1，否则 0——残缺候选再通顺也压不过达标者；
+    达标档内部按 **语言流畅度 logprob** 取高者，专治「格律满分但文字堆砌」；
+    最后再比格律总分 score 殿后。这样主选「最像人话的达标诗」，而非「最工整的堆砌」。
+    """
+    formed = 1 if (c["line_len"] >= 0.999 and c["rhyme"] >= 0.999) else 0
+    return (formed, c["logprob"], c["score"])
+
+
 def _rank_candidates(items, pattern_len):
-    """给候选补打分与名次：主键格律分（句长/押韵/平仄），同分以模型 logprob 决胜。
+    """给候选补打分与名次：格律达标优先，达标内按 logprob 取最通顺（见 _candidate_key）。
 
     items 每项须含 text（续写文本）、full（打分文本 = 起句 + 续写）、logprob、tokens；
     full 只在打分时用，排完即移除，绝不落进响应。
@@ -415,7 +426,7 @@ def _rank_candidates(items, pattern_len):
     for it in items:
         it["score"], detail = _score_candidate(it.pop("full"), pattern_len)
         it.update(detail)
-    items.sort(key=lambda c: (c["score"], c["logprob"]), reverse=True)   # 稳定排序，同分保持生成序
+    items.sort(key=_candidate_key, reverse=True)   # 稳定排序，同键保持生成序
     for i, c in enumerate(items):
         c["rank"] = i + 1
     return items
@@ -498,7 +509,7 @@ _INDEX_HTML = r"""<!doctype html>
     <label>温度 <input id="t" type="range" min="0.1" max="1.5" step="0.1" value="0.8"><span id="tv">0.8</span></label>
     <label>重复惩罚 <input id="rp" type="range" min="1" max="1.5" step="0.05" value="1.1"><span id="rpv">1.1</span></label>
     <label><input id="m" type="checkbox"> 句长约束</label>
-    <label><input id="best" type="checkbox"> 选优4版</label>
+    <label><input id="best" type="checkbox"> 选优8版</label>
     <label><input id="st" type="checkbox" checked> 流式</label>
     <button id="go">生成</button>
     <button id="retry" class="chip">换一版</button>
@@ -563,7 +574,7 @@ async function run() {
   };
   if ($('s').value) body.style = $('s').value;
   if ($('m').checked) body.enforce_meter = true;
-  if ($('best').checked) { body.n = 4; body.stream = false; }
+  if ($('best').checked) { body.n = 8; body.stream = false; }
 
   lastPrompt = body.prompt;
   cands = []; candIdx = 0;

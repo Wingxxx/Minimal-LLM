@@ -457,6 +457,18 @@ def test_rank_candidates_by_prosody_then_logprob():
     assert [c["text"] for c in _rank_candidates(tied, 5)] == ["B2", "B1"], tied
     print("rank candidates PASS")
 
+def test_candidate_key_prefers_fluent_within_form():
+    """选优键：格律达标（句长满+押韵满）压过一切；达标内部按 logprob 取最通顺，score 仅殿后"""
+    from server import _candidate_key
+    fluent = {"line_len": 1.0, "rhyme": 1.0, "logprob": -1.0, "score": 2.0}
+    formal = {"line_len": 1.0, "rhyme": 1.0, "logprob": -4.0, "score": 3.5}
+    assert _candidate_key(fluent) > _candidate_key(formal), \
+        "格律都达标时，应选语言更通顺（logprob 更高）的，而不是格律分更高但更生硬的"
+    broken = {"line_len": 0.5, "rhyme": 1.0, "logprob": -0.1, "score": 3.0}
+    assert _candidate_key(formal) > _candidate_key(broken), \
+        "断句不全的候选再通顺，也不得压过格律达标的候选"
+    print("candidate key prefer fluent PASS")
+
 def test_server_bon_endpoint():
     """n=2 走真 HTTP：回 2 个候选、按 rank 排序、text 即榜首；n>1 配流式 400"""
     srv, engine, port = create_server(_StubModel(), _STOI, _ITOS, ctx_len=_CTX, port=0)
@@ -903,6 +915,7 @@ if __name__ == "__main__":
     test_style_to_pattern_len()
     test_mean_logprob_math()
     test_rank_candidates_by_prosody_then_logprob()
+    test_candidate_key_prefers_fluent_within_form()
     test_server_bon_endpoint()
     test_engine_passes_should_stop()
     test_index_has_controls()
