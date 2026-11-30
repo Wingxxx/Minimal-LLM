@@ -22,6 +22,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlsplit
 
 import meter
+import prosody
 import train
 from model.backend import np as bnp, onp, as_numpy
 from model.gpt import GPT
@@ -41,6 +42,7 @@ _FIELD_TYPES = {
     "top_k": (int,),
     "top_p": (int, float),
     "repetition_penalty": (int, float),
+    "n": (int,),
     "stream": (bool,),
     "enforce_meter": (bool,),
 }
@@ -127,29 +129,63 @@ class InferenceEngine:
             finally:
                 req.done.set()
 
+    def _generate_once(self, ids, p, req):
+        """跑一次生成，返回 (续写文本, 续写 token 数, 完整 idx)。"""
+        def cb(tok):
+            # 取消后不再回调：连接已断，写 socket 只会抛异常
+            if not req.cancelled:
+                req.on_token(self.itos.get(tok, ""))
+        out = self.model.generate(ids, p["max_tokens"], temperature=p["temperature"],
+                                  top_k=p["top_k"], top_p=p["top_p"],
+                                  logits_processor=p["logits_processor"],
+                                  on_token=cb if req.on_token is not None else None)
+        new = as_numpy(out)[0, ids.shape[1]:]          # 只取续写部分（不含 prompt）
+        text = "".join(self.itos.get(int(t), "") for t in new)
+        return text, int(len(new)), out
+
     def _run(self, req):
         p = req.params
         started = time.perf_counter()
         queued_ms = (started - req.enqueued_at) * 1000.0
         ids = onp.asarray([p["prompt_ids"]], dtype=onp.int64)
-        cb = None
-        if req.on_token is not None:
-            def cb(tok):
-                # 取消后不再回调：连接已断，写 socket 只会抛异常
-                if not req.cancelled:
-                    req.on_token(self.itos.get(tok, ""))
-        out = self.model.generate(ids, p["max_tokens"], temperature=p["temperature"],
-                                  top_k=p["top_k"], top_p=p["top_p"],
-                                  logits_processor=p["logits_processor"], on_token=cb)
-        new = as_numpy(out)[0, ids.shape[1]:]          # 只取续写部分（不含 prompt）
-        text = "".join(self.itos.get(int(t), "") for t in new)
-        result = {"text": text,
-                  "prompt": p["prompt"],
-                  "style": p["style"],
-                  "head": p["head"],
-                  "tokens": int(len(new)),
-                  "queued_ms": round(queued_ms, 2),
-                  "elapsed_ms": round((time.perf_counter() - started) * 1000.0, 2)}
+        n = p["n"]
+        if n == 1:
+            text, tokens, _out = self._generate_once(ids, p, req)
+            result = {"text": text,
+                      "prompt": p["prompt"],
+                      "style": p["style"],
+                      "head": p["head"],
+                      "tokens": tokens,
+                      "queued_ms": round(queued_ms, 2),
+                      "elapsed_ms": round((time.perf_counter() - started) * 1000.0, 2)}
+        else:
+            items = []
+            for i in range(n):
+                if req.cancelled:                      # 客户端已断：不再白跑后续候选
+                    break
+                text, tokens, out = self._generate_once(ids, p, req)
+                items.append({"text": text,
+                              "tokens": tokens,
+                              "logprob": round(_mean_logprob(self.model, out, ids.shape[1]), 4),
+                              "full": _strip_special(p["prompt"] + text),
+                              "_gen_index": i})
+            if not items:
+                raise RuntimeError("request cancelled before any candidate")
+            ranked = _rank_candidates(items, p["pattern_len"])
+            best_index = ranked[0].pop("_gen_index")
+            for c in ranked:
+                c.pop("_gen_index", None)
+            best = ranked[0]
+            result = {"text": best["text"],
+                      "prompt": p["prompt"],
+                      "style": p["style"],
+                      "head": p["head"],
+                      "tokens": best["tokens"],
+                      "queued_ms": round(queued_ms, 2),
+                      "elapsed_ms": round((time.perf_counter() - started) * 1000.0, 2),
+                      "n": n,
+                      "best_index": best_index,
+                      "candidates": ranked}
         if p["oov_dropped"] > 0:                        # 仅当确有字符被跳过时才出现
             result["oov_dropped"] = int(p["oov_dropped"])
         return result
@@ -217,6 +253,16 @@ def validate_params(raw_body, stoi, ctx_len):
         return None, {"status": 400, "error": "prompt too long", "prompt_tokens": len(ids),
                       "ctx_len": ctx_len, "max_tokens_available": max(available, 0)}
 
+    n = body.get("n", 1)
+    if n is None:
+        n = 1
+    if int(n) < 1 or int(n) > 8:
+        return None, {"status": 400, "error": "invalid n"}
+    stream = bool(body.get("stream", False))
+    if stream and int(n) > 1:
+        # 最优候选要等全部跑完才知道，流式只能是假流式：响亮拒绝，不做静默降级
+        return None, {"status": 400, "error": "stream not supported with n>1"}
+
     enforce_meter = bool(body.get("enforce_meter", False))
     meter_proc = None
     if enforce_meter:
@@ -243,7 +289,9 @@ def validate_params(raw_body, stoi, ctx_len):
         "repetition_penalty": float(repetition_penalty),
         "top_k": None if (top_k is None or int(top_k) <= 0) else int(top_k),
         "top_p": None if top_p is None else float(top_p),
-        "stream": bool(body.get("stream", False)),
+        "stream": stream,
+        "n": int(n),
+        "pattern_len": _pattern_len_of(style),
         "enforce_meter": enforce_meter,
         "oov_dropped": oov_dropped,
         "logits_processor": processor,
@@ -311,6 +359,65 @@ def _compose_processors(*procs):
             logits = p(logits, idx)
         return logits
     return pipeline
+
+
+def _pattern_len_of(style):
+    """诗体 → 目标句长（5/7）；杂言与不指定返回 None（沿用格律工具的推断）。"""
+    return _STYLE_LINE_LEN.get(style)
+
+
+def _mean_logprob_from_logits(logits, ids, start):
+    """续写片段的平均对数似然（nats，≤0）：纯数学，便于脱网对拍。
+
+    ids 为 [1,T]，logits 为 [T,V]（与 ids 同长）；预测 ids[t] 用 logits[t-1]。
+    故取 logits[start-1 : ...] 与 ids[start:] 逐位对齐，逐位 log-softmax（max 平移防溢出）。
+    """
+    tgt = onp.asarray(ids)[0][start:]
+    if len(tgt) == 0:                        # 一个 token 都没续（极端取消情形）
+        return 0.0
+    x = onp.asarray(logits)[start - 1:start - 1 + len(tgt)]
+    m = x.max(axis=-1, keepdims=True)
+    lse = onp.log(onp.exp(x - m).sum(axis=-1, keepdims=True)) + m
+    picked = x[onp.arange(len(tgt)), tgt]
+    return float((picked - lse[:, 0]).mean())
+
+
+def _mean_logprob(model, ids, start):
+    """跑一次全量前向取平均对数似然；只在 n>1 选优时调用，n=1 不付这份开销。"""
+    return _mean_logprob_from_logits(as_numpy(model.forward(ids))[0], as_numpy(ids), start)
+
+
+def _strip_special(text):
+    """剥掉模型可能吐出的诗体特殊 token（itos 中它们是字面量），避免污染格律打分。"""
+    for tok in train.SPECIAL_TOKENS:
+        text = text.replace(tok, "")
+    return text
+
+
+def _score_candidate(text, pattern_len):
+    """候选打分：总分复用 prosody.score_candidate，分项供前端展示（同一套函数，无口径漂移）。"""
+    score = prosody.score_candidate(text, pattern_len=pattern_len)
+    lens = prosody.line_len_of(text, prosody.DEFAULT_PUNCT)
+    expect = pattern_len if pattern_len is not None else (lens[0] if lens else prosody.DEFAULT_LINE_LEN)
+    detail = {"line_len": round(prosody.check_line_len(text, expect), 4),
+              "rhyme": round(prosody.check_rhyme(text).main, 4),
+              "tone": round(prosody.check_tone(text, pattern_len).main, 4)}
+    return round(score, 6), detail
+
+
+def _rank_candidates(items, pattern_len):
+    """给候选补打分与名次：主键格律分（句长/押韵/平仄），同分以模型 logprob 决胜。
+
+    items 每项须含 text（续写文本）、full（打分文本 = 起句 + 续写）、logprob、tokens；
+    full 只在打分时用，排完即移除，绝不落进响应。
+    """
+    for it in items:
+        it["score"], detail = _score_candidate(it.pop("full"), pattern_len)
+        it.update(detail)
+    items.sort(key=lambda c: (c["score"], c["logprob"]), reverse=True)   # 稳定排序，同分保持生成序
+    for i, c in enumerate(items):
+        c["rank"] = i + 1
+    return items
 
 
 def load_serving_model(path):
@@ -390,6 +497,7 @@ _INDEX_HTML = r"""<!doctype html>
     <label>温度 <input id="t" type="range" min="0.1" max="1.5" step="0.1" value="0.8"><span id="tv">0.8</span></label>
     <label>重复惩罚 <input id="rp" type="range" min="1" max="1.5" step="0.05" value="1.1"><span id="rpv">1.1</span></label>
     <label><input id="m" type="checkbox"> 句长约束</label>
+    <label><input id="best" type="checkbox"> 选优4版</label>
     <label><input id="st" type="checkbox" checked> 流式</label>
     <button id="go">生成</button>
   </div>
@@ -402,6 +510,10 @@ $('t').addEventListener('input', () => { $('tv').textContent = $('t').value; });
 $('rp').addEventListener('input', () => { $('rpv').textContent = $('rp').value; });
 $('p').addEventListener('keydown', e => { if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); run(); } });
 $('go').addEventListener('click', run);
+$('best').addEventListener('change', () => {
+  $('st').disabled = $('best').checked;        // 选优必等全部候选，流式只能是假流式
+  if ($('best').checked) $('st').checked = false;
+});
 document.querySelectorAll('#presets button').forEach(b => b.addEventListener('click', () => {
   $('s').value = b.dataset.style;            // 诗体一并锁句长与标签
   $('n').value = b.dataset.max;              // 续写字数按体裁给足
@@ -418,6 +530,7 @@ async function run() {
   };
   if ($('s').value) body.style = $('s').value;
   if ($('m').checked) body.enforce_meter = true;
+  if ($('best').checked) { body.n = 4; body.stream = false; }
 
   $('out').textContent = body.prompt;
   $('meta').textContent = '生成中…';
@@ -431,7 +544,14 @@ async function run() {
       const d = await resp.json();
       if (!resp.ok) { $('out').textContent = '错误：' + (d.detail || d.error); return; }
       $('out').textContent = body.prompt + d.text;
-      $('meta').textContent = 'tokens ' + d.tokens + ' · 排队 ' + d.queued_ms + 'ms · 推理 ' + d.elapsed_ms + 'ms';
+      let meta = 'tokens ' + d.tokens + ' · 排队 ' + d.queued_ms + 'ms · 推理 ' + d.elapsed_ms + 'ms';
+      if (d.candidates) {                       // 选优：亮出榜首的格律分项
+        const c = d.candidates[0];
+        meta += ' · 候选 ' + d.candidates.length + ' · 格律分 ' + c.score.toFixed(2) +
+                ' · 句长 ' + c.line_len.toFixed(2) + ' · 押韵 ' + c.rhyme.toFixed(2) +
+                ' · 平仄 ' + c.tone.toFixed(2);
+      }
+      $('meta').textContent = meta;
       return;
     }
     const reader = resp.body.getReader();

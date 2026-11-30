@@ -41,6 +41,10 @@ class _StubModel:
                 time.sleep(self.delay)
         return np.concatenate([idx, np.asarray([picked], dtype=idx.dtype)], axis=1)
 
+    def forward(self, idx):
+        """打分用的前向桩：均匀 logits（全 0）→ 平均对数似然恒为 -log(32)。"""
+        return np.zeros((idx.shape[0], idx.shape[1], 32))
+
 _ITOS = {1: "甲", 2: "乙", 3: "丙", 4: "丁"}
 _STOI = {"床": 0, "前": 1, "明": 2, "月": 3, "光": 4, "，": 5, "。": 6, "\n": 7,
          "<五绝>": 8, "<七绝>": 9, "<五律>": 10, "<七律>": 11, "<杂言>": 12}
@@ -49,6 +53,7 @@ _CTX = 8
 def _mkparams(prompt="床前明月光", max_tokens=3, **kw):
     p = {"prompt": prompt, "head": prompt, "prompt_ids": [0, 1, 2, 3, 4], "style": None,
          "max_tokens": max_tokens, "temperature": 1.0, "top_k": None, "top_p": None,
+         "repetition_penalty": 1.1, "n": 1, "pattern_len": None,
          "stream": False, "enforce_meter": False, "oov_dropped": 0, "logits_processor": None}
     p.update(kw)
     return p
@@ -383,6 +388,90 @@ def test_index_has_presets():
         assert f'data-style="{style}"' in html and f'data-max="{mx}"' in html, (style, mx)
     assert 'data-style=""' in html, "缺「自由续写」预设"
     print("index presets PASS")
+
+
+# ---------- S3：多候选 + 格律选优 ----------
+
+def test_validate_n_default_and_bounds():
+    """n 契约：默认 1；0/负数/超 8 → 400；小数走类型错误"""
+    p, err = validate_params(_body(), _STOI, 64)
+    assert err is None and p["n"] == 1, (err, p)
+    p, err = validate_params(_body(n=4), _STOI, 64)
+    assert err is None and p["n"] == 4, (err, p)
+    for v in (0, -1, 9):
+        p, err = validate_params(_body(n=v), _STOI, 64)
+        assert p is None and err["status"] == 400 and err["error"] == "invalid n", (v, err)
+    p, err = validate_params(_body(n=2.5), _STOI, 64)
+    assert p is None and err["error"] == "invalid field type", err
+    print("validate n PASS")
+
+def test_validate_stream_with_n_rejected():
+    """选优须等全部候选跑完，流式无从谈起 → 响亮拒绝，不做假流式"""
+    p, err = validate_params(_body(stream=True, n=2), _STOI, 64)
+    assert p is None and err["status"] == 400, (p, err)
+    assert err["error"] == "stream not supported with n>1", err
+    print("validate stream+n rejected PASS")
+
+def test_style_to_pattern_len():
+    """诗体 → 目标句长；杂言/不指定为 None（沿用推断）"""
+    from server import _pattern_len_of
+    assert _pattern_len_of("五绝") == 5 and _pattern_len_of("五律") == 5
+    assert _pattern_len_of("七绝") == 7 and _pattern_len_of("七律") == 7
+    assert _pattern_len_of("杂言") is None and _pattern_len_of(None) is None
+    print("style to pattern_len PASS")
+
+def test_mean_logprob_math():
+    """平均对数似然：均匀分布 = -log(V)；某位近乎确定则整体抬高"""
+    from server import _mean_logprob_from_logits
+    ids = np.asarray([[0, 1, 2]])                    # start=1 → 预测 ids[1:] 两个 token
+    logits = np.zeros((3, 4))                        # V=4 均匀
+    lp = _mean_logprob_from_logits(logits, ids, 1)
+    assert abs(lp + np.log(4)) < 1e-9, lp
+    logits2 = np.zeros((3, 4)); logits2[0, 1] = 10.0  # 首个待预测 token 近乎确定
+    lp2 = _mean_logprob_from_logits(logits2, ids, 1)
+    assert -0.70 < lp2 < -0.68, lp2
+    print("mean logprob math PASS", round(lp, 4), round(lp2, 4))
+
+def test_rank_candidates_by_prosody_then_logprob():
+    """排序主键为格律分（句长/押韵/平仄），同分才比模型 logprob"""
+    from server import _rank_candidates
+    items = [
+        {"text": "A", "full": "床前明月光，疑是地。", "logprob": -0.1, "tokens": 2},
+        {"text": "B", "full": "床前明月光，疑是地上霜。举头望明月，低头思故乡。",
+         "logprob": -2.0, "tokens": 2},
+    ]
+    ranked = _rank_candidates(items, 5)
+    assert ranked[0]["text"] == "B" and ranked[0]["rank"] == 1, ranked
+    assert ranked[1]["rank"] == 2, ranked
+    assert ranked[0]["line_len"] == 1.0 and ranked[1]["line_len"] == 0.5, ranked
+    assert "full" not in ranked[0], "打分文本不应泄漏进响应"
+    # 同分：logprob 高者在前
+    tied = [
+        {"text": "B1", "full": "床前明月光，疑是地上霜。举头望明月，低头思故乡。",
+         "logprob": -3.0, "tokens": 1},
+        {"text": "B2", "full": "床前明月光，疑是地上霜。举头望明月，低头思故乡。",
+         "logprob": -1.0, "tokens": 1},
+    ]
+    assert [c["text"] for c in _rank_candidates(tied, 5)] == ["B2", "B1"], tied
+    print("rank candidates PASS")
+
+def test_server_bon_endpoint():
+    """n=2 走真 HTTP：回 2 个候选、按 rank 排序、text 即榜首；n>1 配流式 400"""
+    srv, engine, port = create_server(_StubModel(), _STOI, _ITOS, ctx_len=_CTX, port=0)
+    try:
+        st, raw = _http(port, "/v1/completions", _body(max_tokens=3, n=2))
+        assert st == 200, (st, raw)
+        d = json.loads(raw)
+        assert d["n"] == 2 and len(d["candidates"]) == 2, d
+        assert d["text"] == "甲乙丙" and d["text"] == d["candidates"][0]["text"], d
+        assert d["candidates"][0]["rank"] == 1 and d["best_index"] == 0, d
+        want = {"score", "line_len", "rhyme", "tone", "logprob", "tokens"}
+        assert all(want <= set(c) for c in d["candidates"]), d
+        st, raw = _http(port, "/v1/completions", _body(max_tokens=3, n=2, stream=True))
+        assert st == 400 and json.loads(raw)["error"] == "stream not supported with n>1", (st, raw)
+    finally:
+        srv.shutdown(); engine.stop(); srv.server_close()
+    print("server BoN endpoint PASS")
 
 
 # ---------- Step 5C：enforce_meter 接线 ----------
@@ -779,6 +868,12 @@ if __name__ == "__main__":
     test_validate_style_tag_not_duplicated()
     test_meter_uses_style_line_len()
     test_index_has_presets()
+    test_validate_n_default_and_bounds()
+    test_validate_stream_with_n_rejected()
+    test_style_to_pattern_len()
+    test_mean_logprob_math()
+    test_rank_candidates_by_prosody_then_logprob()
+    test_server_bon_endpoint()
     test_enforce_meter_wiring_holds_line_len()
     test_server_routes_and_non_stream()
     test_server_index_page()
