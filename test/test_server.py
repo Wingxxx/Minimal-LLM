@@ -27,9 +27,11 @@ class _StubModel:
         self.boom_at = boom_at
         self.delay = delay
         self.calls = 0
+        self.should_stop = None          # 引擎交来的「取消即停」钩子（用于断言已接线）
 
     def generate(self, idx, max_new_tokens, temperature=1.0, top_k=None, top_p=None,
-                 kv_cache=None, logits_processor=None, on_token=None):
+                 kv_cache=None, logits_processor=None, on_token=None, should_stop=None):
+        self.should_stop = should_stop
         self.calls += 1
         if self.boom_at == self.calls:
             raise RuntimeError("桩模型故意失败")
@@ -474,6 +476,34 @@ def test_server_bon_endpoint():
     print("server BoN endpoint PASS")
 
 
+# ---------- S4：停止 / 复制 / 继续写 ----------
+
+def test_engine_passes_should_stop():
+    """真停：引擎把「取消即停」钩子交到模型手里；未取消时钩子必须返回 False"""
+    m = _StubModel()
+    srv, engine, port = create_server(m, _STOI, _ITOS, ctx_len=_CTX, port=0)
+    try:
+        st, raw = _http(port, "/v1/completions", _body(max_tokens=3))
+        assert st == 200, (st, raw)
+        assert callable(m.should_stop), m.should_stop
+        assert m.should_stop() is False, "未取消时钩子不得喊停"
+    finally:
+        srv.shutdown(); engine.stop(); srv.server_close()
+    print("engine should_stop hook PASS")
+
+def test_index_has_controls():
+    """试玩页含停止/复制/继续/换一版，停止走 AbortController（真断连→服务端真停）"""
+    srv, engine, port = create_server(_StubModel(), _STOI, _ITOS, ctx_len=_CTX, port=0)
+    try:
+        with urllib.request.urlopen(f"http://127.0.0.1:{port}/", timeout=10) as resp:
+            html = resp.read().decode("utf-8")
+    finally:
+        srv.shutdown(); engine.stop(); srv.server_close()
+    for needle in ('id="stop"', 'id="copy"', 'id="cont"', 'id="retry"', 'AbortController'):
+        assert needle in html, needle
+    print("index controls PASS")
+
+
 # ---------- Step 5C：enforce_meter 接线 ----------
 
 _PSTOI = {"床": 1, "前": 2, "明": 3, "月": 4, "光": 5, "，": 6, "。": 7, "\n": 8}
@@ -874,6 +904,8 @@ if __name__ == "__main__":
     test_mean_logprob_math()
     test_rank_candidates_by_prosody_then_logprob()
     test_server_bon_endpoint()
+    test_engine_passes_should_stop()
+    test_index_has_controls()
     test_enforce_meter_wiring_holds_line_len()
     test_server_routes_and_non_stream()
     test_server_index_page()

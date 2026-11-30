@@ -138,7 +138,8 @@ class InferenceEngine:
         out = self.model.generate(ids, p["max_tokens"], temperature=p["temperature"],
                                   top_k=p["top_k"], top_p=p["top_p"],
                                   logits_processor=p["logits_processor"],
-                                  on_token=cb if req.on_token is not None else None)
+                                  on_token=cb if req.on_token is not None else None,
+                                  should_stop=lambda: req.cancelled)
         new = as_numpy(out)[0, ids.shape[1]:]          # 只取续写部分（不含 prompt）
         text = "".join(self.itos.get(int(t), "") for t in new)
         return text, int(len(new)), out
@@ -500,6 +501,10 @@ _INDEX_HTML = r"""<!doctype html>
     <label><input id="best" type="checkbox"> 选优4版</label>
     <label><input id="st" type="checkbox" checked> 流式</label>
     <button id="go">生成</button>
+    <button id="retry" class="chip">换一版</button>
+    <button id="stop" class="chip" hidden>停止</button>
+    <button id="copy" class="chip">复制</button>
+    <button id="cont" class="chip">继续</button>
   </div>
   <pre id="out"></pre>
   <div class="meta" id="meta"></div>
@@ -510,6 +515,19 @@ $('t').addEventListener('input', () => { $('tv').textContent = $('t').value; });
 $('rp').addEventListener('input', () => { $('rpv').textContent = $('rp').value; });
 $('p').addEventListener('keydown', e => { if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); run(); } });
 $('go').addEventListener('click', run);
+$('stop').addEventListener('click', () => { if (ac) ac.abort(); });   // 真断连 → 服务端真停
+$('retry').addEventListener('click', () => {
+  if (cands.length > 1 && candIdx + 1 < cands.length) { candIdx++; showCandidate(); }
+  else run();                                     // 候选轮完（或无候选）再要一批
+});
+$('copy').addEventListener('click', async () => {
+  try { await navigator.clipboard.writeText($('out').textContent); $('meta').textContent = '已复制'; }
+  catch (e) { $('meta').textContent = '复制失败：' + e; }
+});
+$('cont').addEventListener('click', () => {
+  $('p').value = $('out').textContent;            // 整首作新起句；诗体保留 → 服务端去重接得上
+  run();
+});
 $('best').addEventListener('change', () => {
   $('st').disabled = $('best').checked;        // 选优必等全部候选，流式只能是假流式
   if ($('best').checked) $('st').checked = false;
@@ -519,6 +537,17 @@ document.querySelectorAll('#presets button').forEach(b => b.addEventListener('cl
   $('n').value = b.dataset.max;              // 续写字数按体裁给足
   if (b.dataset.style) $('m').checked = true;  // 有诗体即默认开句长约束
 }));
+
+let ac = null, cands = [], candIdx = 0, lastPrompt = '';
+
+function showCandidate() {
+  const c = cands[candIdx];
+  $('out').textContent = lastPrompt + c.text;
+  $('meta').textContent = '候选 ' + (candIdx + 1) + '/' + cands.length +
+    ' · 格律分 ' + c.score.toFixed(2) + ' · 句长 ' + c.line_len.toFixed(2) +
+    ' · 押韵 ' + c.rhyme.toFixed(2) + ' · 平仄 ' + c.tone.toFixed(2) +
+    ' · logprob ' + c.logprob.toFixed(2) + ' · tokens ' + c.tokens;
+}
 
 async function run() {
   const body = {
@@ -532,18 +561,24 @@ async function run() {
   if ($('m').checked) body.enforce_meter = true;
   if ($('best').checked) { body.n = 4; body.stream = false; }
 
+  lastPrompt = body.prompt;
+  cands = []; candIdx = 0;
   $('out').textContent = body.prompt;
   $('meta').textContent = '生成中…';
   $('go').disabled = true;
+  $('stop').hidden = !body.stream;          // 非流式点了也停不了服务端，索性不给按
+  ac = new AbortController();
   const t0 = performance.now();
   try {
     const resp = await fetch('/v1/completions', {
-      method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body)
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(body), signal: ac.signal
     });
     if (!body.stream) {
       const d = await resp.json();
       if (!resp.ok) { $('out').textContent = '错误：' + (d.detail || d.error); return; }
       $('out').textContent = body.prompt + d.text;
+      cands = d.candidates || [];
       let meta = 'tokens ' + d.tokens + ' · 排队 ' + d.queued_ms + 'ms · 推理 ' + d.elapsed_ms + 'ms';
       if (d.candidates) {                       // 选优：亮出榜首的格律分项
         const c = d.candidates[0];
@@ -575,9 +610,12 @@ async function run() {
     }
     $('meta').textContent = '流式结束 · 耗时 ' + (performance.now() - t0).toFixed(0) + 'ms';
   } catch (e) {
-    $('out').textContent += '\n请求失败：' + e;
+    if (e && e.name === 'AbortError') $('meta').textContent = '已停止';
+    else $('out').textContent += '\n请求失败：' + e;
   } finally {
     $('go').disabled = false;
+    $('stop').hidden = true;
+    ac = null;
   }
 }
 </script>

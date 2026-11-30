@@ -61,7 +61,28 @@ def test_generate_on_token_callback():
         f"回调收到的 token 应逐项等于新增部分：{seen} vs {out[0, idx.shape[1]:].tolist()}"
     print("generate on_token PASS", seen)
 
+def test_generate_should_stop_early():
+    """should_stop：每步采样前询问，为真立刻停（真停算力，不是只停回显）"""
+    gpt = GPT(vocab_size=30, d_model=16, n_head=4, n_layer=2, ctx_len=10)
+    idx = np.array([[1, 2, 3]])                  # prompt 长 3；ctx_len=10，续写 6 不越界
+    np.random.seed(7)
+    base = gpt.generate(idx, 6, temperature=1.0, top_k=None)   # 旧路径基准
+    seen, calls = [], {"n": 0}
+    def stop():
+        calls["n"] += 1
+        return calls["n"] > 2                    # 第三次询问时喊停
+    np.random.seed(7)
+    out = gpt.generate(idx, 6, temperature=1.0, top_k=None, on_token=seen.append,
+                       should_stop=stop)
+    assert out.shape == (1, 5), out.shape         # 只多两个 token
+    assert len(seen) == 2, seen
+    assert np.array_equal(out, base[:, :5]), "提前停下的前缀必须与不设钩子时逐位一致"
+    np.random.seed(7)
+    base2 = gpt.generate(idx, 6, temperature=1.0, top_k=None, should_stop=None)
+    assert np.array_equal(base, base2), "should_stop=None 不得改变生成结果"
+    print("generate should_stop PASS", seen)
+
 if __name__ == "__main__":
     test_gpt_loss_and_backward(); test_gpt_kv_cache(); test_save_load(); test_parameter_count()
-    test_generate_on_token_callback()
+    test_generate_on_token_callback(); test_generate_should_stop_early()
     print("ALL GPT TESTS PASS")

@@ -307,7 +307,7 @@ class GPT:
         return dy
 
     def generate(self, idx, max_new_tokens, temperature=1.0, top_k=None, top_p=None,
-                 kv_cache=None, logits_processor=None, on_token=None):
+                 kv_cache=None, logits_processor=None, on_token=None, should_stop=None):
         """自回归生成：从 idx [1,T] 续写 max_new_tokens 个 token，返回 [1, T+new]。
 
         kv_cache 为空则内部初始化（每层一份 [K,V] 空缓存）：prefill 一次把整段
@@ -319,6 +319,9 @@ class GPT:
 
         on_token：可选回调 (token_id: int)，每采样出一个 token 并拼回序列后立即调用，
         供流式服务逐 token 回推；默认 None 时生成结果与采样流均与旧版逐位一致。
+
+        should_stop：可选无参回调，每步采样前询问；返回真即**立即停止**（真停算力，
+        返回已生成的前缀）。默认 None 时行为与旧版逐位一致。
         """
         if kv_cache is None:
             head_dim = self.d_model // self.n_head    # 每头维度（与注意力层一致）
@@ -328,6 +331,8 @@ class GPT:
                         for _ in range(self.n_layer)]
         self.forward(idx, kv_cache)                   # prefill：整段 prompt 前向，顺带填满缓存
         for _ in range(max_new_tokens):
+            if should_stop is not None and should_stop():   # 客户端已放弃：不再白烧算力
+                break
             logits = self.forward(idx[:, -1:], kv_cache)  # decode：每次只喂最后 1 个 token
             # logits[0, -1, :]：B=1 生成，取末位置得分 -> 一维 [V]
             step_logits = logits[0, -1, :]
