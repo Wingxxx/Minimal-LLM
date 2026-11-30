@@ -30,6 +30,8 @@ from model.gpt import GPT
 ARCH = dict(d_model=256, n_head=8, n_layer=6, ctx_len=128)
 # 合法诗体：由特殊 token 派生（"<五绝>" -> "五绝"），避免两处定义漂移
 STYLES = tuple(tok[1:-1] for tok in train.SPECIAL_TOKENS)
+# 诗体 → 目标句长：句长约束按诗体锁死，不按起句末半句推断（杂言/不指定则沿用推断）
+_STYLE_LINE_LEN = {"五绝": 5, "五律": 5, "七绝": 7, "七律": 7}
 # 请求字段类型表；bool 单独处理（bool 是 int 的子类，混用会放过 True 当 max_tokens）
 _FIELD_TYPES = {
     "prompt": (str,),
@@ -182,9 +184,12 @@ def validate_params(raw_body, stoi, ctx_len):
         return None, {"status": 400, "error": "invalid style", "allowed": list(STYLES)}
 
     prompt = body.get("prompt") or ""
-    if not prompt:
+    if not prompt and not style:
+        # 两者皆空才拒绝：只给诗体时 head = "<诗体>" 本身是合法开头（一键成诗）
         return None, {"status": 400, "error": "empty prompt after tokenize"}
-    head = ("<%s>" % style) + prompt if style else prompt
+    tag = ("<%s>" % style) if style else ""
+    # 起句自带同款标签则不再拼接：否则模型会看到 <五绝><五绝>（继续写场景必踩）
+    head = prompt if (tag and prompt.startswith(tag)) else (tag + prompt)
     ids = train.encode(head, stoi)
     if len(ids) == 0:      # 全为词表外字符：严禁以换行符兜底，否则掩盖客户端输入错误
         return None, {"status": 400, "error": "empty prompt after tokenize"}
@@ -215,7 +220,7 @@ def validate_params(raw_body, stoi, ctx_len):
     enforce_meter = bool(body.get("enforce_meter", False))
     meter_proc = None
     if enforce_meter:
-        meter_proc = _meter_processor(stoi)
+        meter_proc = _meter_processor(stoi, _STYLE_LINE_LEN.get(style))
         if meter_proc is None:
             # 词表缺句读 → 句长约束无法执行。响亮失败，严禁当作「无约束」照常生成。
             return None, {"status": 500, "error": "meter constraint unavailable",
@@ -245,8 +250,11 @@ def validate_params(raw_body, stoi, ctx_len):
     }, None
 
 
-def _meter_processor(stoi):
+def _meter_processor(stoi, line_len=None):
     """构造本请求专属的句长约束处理器；词表缺句读时返回 None（由调用方响亮拒绝）。
+
+    line_len：目标句长（5/7）。有诗体时由 `_STYLE_LINE_LEN` 显式传入，避免「四字起句
+    被推断成四言」；杂言/不指定传 None，沿用 meter 的起句推断。
 
     口径与 tools/prosody_eval.py 一致：
       - punct_ids     「，」「。」（可作断句的标点）
@@ -261,7 +269,7 @@ def _meter_processor(stoi):
     if len(punct_ids) != 2:
         return None
     return meter.make_meter_processor(
-        punct_ids, stoi["，"], stoi["。"],
+        punct_ids, stoi["，"], stoi["。"], line_len=line_len,
         non_hanzi_ids=[i for c, i in stoi.items() if not ("\u4e00" <= c <= "\u9fff")],
         newline_id=stoi.get("\n"))
 
@@ -350,6 +358,9 @@ _INDEX_HTML = r"""<!doctype html>
   button { margin-left:auto; padding:9px 24px; border:0; border-radius:9px; background:var(--accent);
            color:#fff; font:inherit; font-weight:600; cursor:pointer; }
   button:disabled { opacity:.55; cursor:wait; }
+  button.chip { margin-left:0; padding:6px 16px; background:#20252f; color:var(--fg);
+                border:1px solid var(--line); font-weight:500; }
+  button.chip:hover { border-color:var(--accent); }
   pre { margin:16px 0 0; padding:14px 16px; min-height:96px; white-space:pre-wrap;
         word-break:break-all; background:#0d0f14; border:1px solid var(--line);
         border-radius:10px; font:inherit; }
@@ -360,6 +371,13 @@ _INDEX_HTML = r"""<!doctype html>
 <div class="card">
   <h1>极简 LLM 试玩台</h1>
   <div class="hint">起句可含诗体标签（如 &lt;五绝&gt;）；句长约束会强制每半句五/七字并以逗号、句号收尾。</div>
+  <div class="row" id="presets">
+    <button class="chip" data-style="五绝" data-max="28">五绝</button>
+    <button class="chip" data-style="七绝" data-max="36">七绝</button>
+    <button class="chip" data-style="五律" data-max="54">五律</button>
+    <button class="chip" data-style="七律" data-max="70">七律</button>
+    <button class="chip" data-style="" data-max="40">自由</button>
+  </div>
   <textarea id="p">床前明月光</textarea>
   <div class="row">
     <label>诗体
@@ -384,6 +402,11 @@ $('t').addEventListener('input', () => { $('tv').textContent = $('t').value; });
 $('rp').addEventListener('input', () => { $('rpv').textContent = $('rp').value; });
 $('p').addEventListener('keydown', e => { if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); run(); } });
 $('go').addEventListener('click', run);
+document.querySelectorAll('#presets button').forEach(b => b.addEventListener('click', () => {
+  $('s').value = b.dataset.style;            // 诗体一并锁句长与标签
+  $('n').value = b.dataset.max;              // 续写字数按体裁给足
+  if (b.dataset.style) $('m').checked = true;  // 有诗体即默认开句长约束
+}));
 
 async function run() {
   const body = {

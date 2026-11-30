@@ -340,6 +340,51 @@ def test_repetition_processor_keeps_meter_mask():
     print("repetition + meter PASS")
 
 
+# ---------- S2：一键成诗预设（服务端三处配套修正） ----------
+
+def test_validate_style_only_empty_prompt():
+    """只给诗体、不起句：<诗体> 本身即是合法开头，不得被「空 prompt」拦下"""
+    p, err = validate_params(_body(prompt="", style="五绝"), _STOI, 64)
+    assert err is None, err
+    assert p["prompt"] == "" and p["head"] == "<五绝>", p
+    assert p["prompt_ids"] == [_STOI["<五绝>"]], p["prompt_ids"]
+    print("style-only empty prompt PASS", p["head"])
+
+def test_validate_style_tag_not_duplicated():
+    """起句自带同款诗体标签时不得再拼一个：否则模型看到 <五绝><五绝>"""
+    p, err = validate_params(_body(prompt="<五绝>床前明月光", style="五绝", max_tokens=2),
+                             _STOI, _CTX)
+    assert err is None, err
+    assert p["head"] == "<五绝>床前明月光", p["head"]
+    assert len(p["prompt_ids"]) == 6, p["prompt_ids"]
+    print("style tag dedupe PASS", p["head"])
+
+def test_meter_uses_style_line_len():
+    """有诗体时句长按诗体锁死，不按起句末半句推断（四字起句 + 七绝应补到七字）"""
+    stoi = dict(_PSTOI); stoi["<七绝>"] = 9
+    p, err = validate_params(_body(prompt="床前明月", style="七绝", max_tokens=6,
+                                   enforce_meter=True), stoi, 16)
+    assert err is None, err
+    ids = _mini_generate(stoi, p["prompt_ids"], 10, p["logits_processor"])
+    gen = ids[len(p["prompt_ids"]):]
+    assert gen[:3] == [1, 1, 1], gen        # 先补齐三字到七言
+    assert gen[3] in (stoi["，"], stoi["。"]), gen   # 第四步才允许断句
+    print("meter uses style line_len PASS", gen)
+
+def test_index_has_presets():
+    """试玩页含一键预设：五绝/七绝/五律/七律/自由，各带 style 与 max_tokens"""
+    srv, engine, port = create_server(_StubModel(), _STOI, _ITOS, ctx_len=_CTX, port=0)
+    try:
+        with urllib.request.urlopen(f"http://127.0.0.1:{port}/", timeout=10) as resp:
+            html = resp.read().decode("utf-8")
+    finally:
+        srv.shutdown(); engine.stop(); srv.server_close()
+    for style, mx in (("五绝", "28"), ("七绝", "36"), ("五律", "54"), ("七律", "70")):
+        assert f'data-style="{style}"' in html and f'data-max="{mx}"' in html, (style, mx)
+    assert 'data-style=""' in html, "缺「自由续写」预设"
+    print("index presets PASS")
+
+
 # ---------- Step 5C：enforce_meter 接线 ----------
 
 _PSTOI = {"床": 1, "前": 2, "明": 3, "月": 4, "光": 5, "，": 6, "。": 7, "\n": 8}
@@ -730,6 +775,10 @@ if __name__ == "__main__":
     test_repetition_processor_penalizes_generated_only()
     test_validate_repetition_penalty_default_and_bounds()
     test_repetition_processor_keeps_meter_mask()
+    test_validate_style_only_empty_prompt()
+    test_validate_style_tag_not_duplicated()
+    test_meter_uses_style_line_len()
+    test_index_has_presets()
     test_enforce_meter_wiring_holds_line_len()
     test_server_routes_and_non_stream()
     test_server_index_page()
