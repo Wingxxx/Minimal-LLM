@@ -300,7 +300,7 @@ python server.py --model model-gelv-m3.npz --host 127.0.0.1 --port 8000
 
 启动后**直接用浏览器打开 <http://127.0.0.1:8000/>** 即为试玩页（无需 ConEmu/curl）：
 点「五绝/七绝/五律/七律」一键预设（自动带诗体标签、句长约束与续写长度），或填起句自选诗体。
-「选优8版」跑八版：先筛格律达标（句长满 + 押韵满），再按语言通顺度（模型 logprob）取最佳，
+「选优8版」跑八版：先筛结构完整（句长满），再按语言通顺度（模型 logprob）取最佳，
 专治「格律工整但文字堆砌」；「换一版」轮换已生成候选，「停止」真断连（服务端同步停算力），
 「复制」取整首，「继续」以当前整首为新起句接力写下一联。
 
@@ -330,7 +330,7 @@ python server.py --model model-gelv-m3.npz --host 127.0.0.1 --port 8000
 | `top_k` | int | 20 | ≤ 0 或 null 视为不启用 |
 | `top_p` | float | null | null 视为不启用 |
 | `repetition_penalty` | float | 1.1 | 乘性重复惩罚：1.0 关、>1 抑制重复（上限 3）；只罚本次续写，起句不罚 |
-| `n` | int | 1 | 候选数（1–8）；`n>1` 时先保格律达标（句长+押韵）、达标内按 logprob 取最通顺，且禁止 `stream` |
+| `n` | int | 1 | 候选数（1–8）；`n>1` 时先保结构完整（句长满）、完整内按 logprob 取最通顺，押韵/平仄作殿后，且禁止 `stream` |
 | `stream` | bool | false | true 时返回 SSE |
 | `enforce_meter` | bool | false | true 时挂采样期句长约束；词表缺「，」「。」则 `500 meter constraint unavailable` |
 
@@ -342,8 +342,8 @@ python server.py --model model-gelv-m3.npz --host 127.0.0.1 --port 8000
 ```
 
 `oov_dropped` 仅在确有词表外字符被跳过时出现。`n > 1` 时另附 `candidates`（按 `rank` 升序，
-`text` 即榜首）与 `best_index`（榜首在生成序中的下标）。排序口径：**格律达标（句长满 + 押韵满）
-优先，达标内按 logprob 取最通顺，同流畅度再比格律总分**。每项含 `score/line_len/rhyme/tone/logprob/tokens`：
+`text` 即榜首）与 `best_index`（榜首在生成序中的下标）。排序口径：**结构完整（句长满）
+优先，完整内按 logprob 取最通顺，押韵/平仄并作格律总分殿后**。每项含 `score/line_len/rhyme/tone/logprob/tokens`：
 
 ```json
 {"text": "光，疑是地上霜。", "n": 4, "best_index": 1, "candidates": [

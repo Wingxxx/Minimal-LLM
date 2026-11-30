@@ -1379,7 +1379,7 @@ Run: `git add cli.py test/test_cli.py test/output-cli.txt test/output-regression
   - 用例：`test_validate_style_only_empty_prompt` / `..._tag_not_duplicated` / `test_meter_uses_style_line_len` / `test_index_has_presets`
 
 - [x] **S3 多候选选优**：`n` 契约、`_mean_logprob(_from_logits)`、`_score_candidate`、`_rank_candidates`；`_run` 拆出 `_generate_once`
-  - 排序口径：**先保格律达标（句长满 + 押韵满），达标内按平均 logprob 取最通顺，再比格律总分**
+  - 排序口径：**先保结构完整（句长满），完整内按平均 logprob 取最通顺，押韵/平仄并入 score 殿后**
     （`_candidate_key`）；专治「格律工整但文字堆砌」；`n=1` 不付打分前向开销
   - 用例：`test_validate_n_default_and_bounds` / `test_validate_stream_with_n_rejected` / `test_style_to_pattern_len` / `test_mean_logprob_math` / `test_rank_candidates_by_prosody_then_logprob` / `test_candidate_key_prefers_fluent_within_form` / `test_server_bon_endpoint`
 

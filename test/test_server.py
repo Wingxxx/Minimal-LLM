@@ -469,6 +469,15 @@ def test_candidate_key_prefers_fluent_within_form():
         "断句不全的候选再通顺，也不得压过格律达标的候选"
     print("candidate key prefer fluent PASS")
 
+def test_candidate_key_prefers_fluent_over_rhyme_when_form_complete():
+    """结构完整（句长满）之后，通顺度优先于押韵；押韵仅作殿后加分，不得让孤零零的押韵生硬句独苗当选"""
+    from server import _candidate_key
+    fluent = {"line_len": 1.0, "rhyme": 0.0, "logprob": -2.0, "score": 2.0}
+    stiff = {"line_len": 1.0, "rhyme": 1.0, "logprob": -3.5, "score": 3.5}
+    assert _candidate_key(fluent) > _candidate_key(stiff), \
+        "结构都完整时，应取更通顺的；不能因押韵满分而选出生硬句"
+    print("candidate key fluent over rhyme PASS")
+
 def test_server_bon_endpoint():
     """n=2 走真 HTTP：回 2 个候选、按 rank 排序、text 即榜首；n>1 配流式 400"""
     srv, engine, port = create_server(_StubModel(), _STOI, _ITOS, ctx_len=_CTX, port=0)
@@ -916,6 +925,7 @@ if __name__ == "__main__":
     test_mean_logprob_math()
     test_rank_candidates_by_prosody_then_logprob()
     test_candidate_key_prefers_fluent_within_form()
+    test_candidate_key_prefers_fluent_over_rhyme_when_form_complete()
     test_server_bon_endpoint()
     test_engine_passes_should_stop()
     test_index_has_controls()

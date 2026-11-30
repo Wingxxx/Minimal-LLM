@@ -409,16 +409,17 @@ def _score_candidate(text, pattern_len):
 def _candidate_key(c):
     """选优排序键（配合 reverse=True，越大越靠前）。
 
-    先按「格律达标」分档：句长满 + 押韵满 记 1，否则 0——残缺候选再通顺也压不过达标者；
-    达标档内部按 **语言流畅度 logprob** 取高者，专治「格律满分但文字堆砌」；
-    最后再比格律总分 score 殿后。这样主选「最像人话的达标诗」，而非「最工整的堆砌」。
+    先按「结构完整」分档：句长满 记 1，否则 0——残缺候选再通顺也压不过完整者；
+    完整档内部按 **语言流畅度 logprob** 取高者，专治「格律满分但文字堆砌」；
+    押韵/平仄并入格律总分 score 最后殿后。这样主选「最像人话的完整诗」，
+    避免「只有一版押韵、其余都更通顺」时被满韵的生硬句独苗绑架。
     """
-    formed = 1 if (c["line_len"] >= 0.999 and c["rhyme"] >= 0.999) else 0
+    formed = 1 if c["line_len"] >= 0.999 else 0
     return (formed, c["logprob"], c["score"])
 
 
 def _rank_candidates(items, pattern_len):
-    """给候选补打分与名次：格律达标优先，达标内按 logprob 取最通顺（见 _candidate_key）。
+    """给候选补打分与名次：结构完整优先，完整内按 logprob 取最通顺（见 _candidate_key）。
 
     items 每项须含 text（续写文本）、full（打分文本 = 起句 + 续写）、logprob、tokens；
     full 只在打分时用，排完即移除，绝不落进响应。
