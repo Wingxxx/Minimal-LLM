@@ -1144,6 +1144,8 @@ data: [DONE]
 3. **无 KV Cache 复用（前缀缓存）**：每个请求从零 prefill，同前缀请求不共享。
 4. **流式超时无法回 504**：SSE 响应头一旦发出，状态码即锁死（HTTP 协议使然）。故流式请求超时改为在事件流内推一条 `data: {"error": "inference timeout"}` 后以 `[DONE]` 收尾；只有非流式超时才回 504。
 5. **吐字途中模型异常同样无法改状态码**：只能推 `data: {"error": "inference failed", "type": ..., "detail": ...}` 收尾。客户端须检查事件流内是否出现 `error` 字段。
+6. **多候选串行**（Task 8）：`n > 1` 由唯一推理线程逐个生成，耗时约为单候选的 n 倍。
+7. **停止只对流式有效**（Task 8）：流式靠客户端断连置 `cancelled`，`generate` 的 `should_stop` 下一步即跳出；非流式点停止只是放弃等待，服务端会跑完本次（≤ `--timeout`）。
 
 #### 6.5 组件与职责
 
@@ -1354,6 +1356,43 @@ Run: `git add cli.py test/test_cli.py test/output-cli.txt test/output-regression
 
 ---
 
+### Task 8: 交互与成诗优化（重复惩罚 / 一键预设 / 多候选选优 / 停止复制继续）
+
+#### 8.1 目标
+把「能用」推到「好用」：少重复、少填表、更合律、可中断可接力。
+
+#### 8.2 接口增量
+
+| 字段 | 类型 | 默认 | 说明 |
+| --- | --- | --- | --- |
+| `repetition_penalty` | number | 1.1 | 乘性重复惩罚（1.0 关，上限 3）；只罚本次续写，起句不罚 |
+| `n` | int | 1 | 候选数 1–8；`n>1` 禁 `stream`（400 `stream not supported with n>1`） |
+
+响应增量：`n>1` 时附 `n` / `best_index` / `candidates[]`（`rank/score/line_len/rhyme/tone/logprob/tokens/text`）。
+
+#### 8.3 实施步骤（TDD，先红后绿，均已完成）
+
+- [x] **S1 重复惩罚**：`make_repetition_processor` + `_compose_processors`（**先罚后掩**，保证 `-inf` 掩码不被前序运算改动）+ 校验 + 页面滑杆
+  - 用例：`test_repetition_processor_off_by_default` / `..._penalizes_generated_only` / `test_validate_repetition_penalty_default_and_bounds` / `test_repetition_processor_keeps_meter_mask`
+
+- [x] **S2 一键成诗**：`_STYLE_LINE_LEN` 按诗体显式锁句长（不再按起句末半句推断）、同款诗体标签去重、仅有诗体时放行空起句、页面五个预设
+  - 用例：`test_validate_style_only_empty_prompt` / `..._tag_not_duplicated` / `test_meter_uses_style_line_len` / `test_index_has_presets`
+
+- [x] **S3 多候选选优**：`n` 契约、`_mean_logprob(_from_logits)`、`_score_candidate`、`_rank_candidates`；`_run` 拆出 `_generate_once`
+  - 排序主键 = 格律分（句长/押韵/平仄，复用 `prosody.score_candidate`），同分比平均 logprob；`n=1` 不付打分前向开销
+  - 用例：`test_validate_n_default_and_bounds` / `test_validate_stream_with_n_rejected` / `test_style_to_pattern_len` / `test_mean_logprob_math` / `test_rank_candidates_by_prosody_then_logprob` / `test_server_bon_endpoint`
+
+- [x] **S4 停止/复制/继续**：`generate(should_stop=...)` 每步采样前询问（**真停算力**）；页面 AbortController、复制（clipboard）、继续（整首作新起句 + 标签去重 + 显式句长）、换一版（候选用尽再请求）
+  - 用例：`test_generate_should_stop_early` / `test_engine_passes_should_stop` / `test_index_has_controls`
+
+- [x] **S5 回归与文档**：全仓 20 套 `fail=0`；README 字段表/错误表/已知限制与本节同步
+
+#### 8.4 已知限制（新增）
+- `n > 1` 串行生成，耗时 ≈ n 倍；「停止」仅流式有效，非流式只放弃等待（见 §6.4-7）。
+- 选优打分只看句长/押韵/平仄，不含对仗（与 `score_candidate` 口径一致，对仗属评估侧指标）。
+
+---
+
 ## 执行与验收顺序一览
 
 | 顺序 | 命令 | 产出 | 验收点 |
@@ -1366,6 +1405,7 @@ Run: `git add cli.py test/test_cli.py test/output-cli.txt test/output-regression
 | T5b | `python train.py *> test/output-train.txt` | model.npz + output | loss <4.5，生成有规律 |
 | T6 | `python test/test_server.py *> test/output-server.txt` | output-server.txt | 流式/非流式/并发/p99 |
 | T7 | `python cli.py "床前明月光" --max-tokens 40 *> test/output-cli.txt` | output-cli.txt | 古诗风格续写；全 OOV / ctx 越界退出码 2 |
+| T8 | `python test/test_server.py` / `python test/test_gpt.py` | — | 重复惩罚/预设/选优/真停 全绿；20 套回归 `fail=0` |
 
 ## 训练资料知识点 → 计划映射
 

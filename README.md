@@ -299,7 +299,9 @@ python server.py --model model-gelv-m3.npz --host 127.0.0.1 --port 8000
 ```
 
 启动后**直接用浏览器打开 <http://127.0.0.1:8000/>** 即为试玩页（无需 ConEmu/curl）：
-填起句、选诗体、勾「句长约束」与「流式」，点「生成」即可。
+点「五绝/七绝/五律/七律」一键预设（自动带诗体标签、句长约束与续写长度），或填起句自选诗体。
+「选优4版」跑四版按格律取最佳，「换一版」轮换已生成候选，「停止」真断连（服务端同步停算力），
+「复制」取整首，「继续」以当前整首为新起句接力写下一联。
 
 参数：`--model` 权重档路径（默认 `model-gelv-m3.npz`）、`--host`（默认 `127.0.0.1`）、
 `--port`（默认 `8000`）、`--timeout` 单请求等待上限秒数（默认 `60`）、
@@ -311,7 +313,7 @@ python server.py --model model-gelv-m3.npz --host 127.0.0.1 --port 8000
 
 | 方法 | 路径 | 说明 |
 | --- | --- | --- |
-| GET | `/` | 浏览器试玩页：起句框、诗体/续写数/温度、句长约束、流式开关，开箱即用 |
+| GET | `/` | 浏览器试玩页：一键诗体预设、重复惩罚、句长约束、选优、停止/复制/继续，开箱即用 |
 | GET | `/health` | `{"status":"ok","model":...,"ctx_len":128}` |
 | GET | `/stats` | `{"count","avg_ms","p50_ms","p99_ms"}`；无请求时返回 `{}`（不编造数字） |
 | POST | `/v1/completions` | 生成：非流式 JSON，或 `stream: true` 走 SSE |
@@ -326,6 +328,8 @@ python server.py --model model-gelv-m3.npz --host 127.0.0.1 --port 8000
 | `temperature` | float | 0.8 | 必须 > 0 |
 | `top_k` | int | 20 | ≤ 0 或 null 视为不启用 |
 | `top_p` | float | null | null 视为不启用 |
+| `repetition_penalty` | float | 1.1 | 乘性重复惩罚：1.0 关、>1 抑制重复（上限 3）；只罚本次续写，起句不罚 |
+| `n` | int | 1 | 候选数（1–8）；`n>1` 时按格律分排序取最优，且禁止 `stream` |
 | `stream` | bool | false | true 时返回 SSE |
 | `enforce_meter` | bool | false | true 时挂采样期句长约束；词表缺「，」「。」则 `500 meter constraint unavailable` |
 
@@ -336,7 +340,16 @@ python server.py --model model-gelv-m3.npz --host 127.0.0.1 --port 8000
  "head": "床前明月光", "tokens": 8, "queued_ms": 0.05, "elapsed_ms": 156.36}
 ```
 
-`oov_dropped` 仅在确有词表外字符被跳过时出现。流式响应为 `text/event-stream`，
+`oov_dropped` 仅在确有词表外字符被跳过时出现。`n > 1` 时另附 `candidates`（按 `rank` 升序，
+`text` 即榜首）与 `best_index`（榜首在生成序中的下标），每项含 `score/line_len/rhyme/tone/logprob/tokens`：
+
+```json
+{"text": "光，疑是地上霜。", "n": 4, "best_index": 1, "candidates": [
+  {"rank": 1, "score": 2.05, "line_len": 1.0, "rhyme": 1.0, "tone": 0.25,
+   "logprob": -2.13, "tokens": 16, "text": "光，疑是地上霜。"}]}
+```
+
+流式响应为 `text/event-stream`，
 逐 token 一条事件，末尾以 `[DONE]` 收尾：
 
 ```
@@ -349,13 +362,16 @@ data: [DONE]
 
 错误约定：`400` 客户端错误（`bad json` / `invalid style` / `empty prompt after tokenize` /
 `prompt too long`（附 `prompt_tokens` 与 `max_tokens_available`）/ `invalid max_tokens` /
-`invalid temperature` / `invalid field type`）；`404` 路径不存在；`500` 推理异常
+`invalid temperature` / `invalid repetition_penalty` / `invalid n` /
+`stream not supported with n>1` / `invalid field type`）；`404` 路径不存在；`500` 推理异常
 （附 `type` 与 `detail`）；`504` 非流式等待超时。
 
 已知限制：流式响应头一旦发出，状态码即锁死，故流式的超时与吐字途中异常改在事件流内推
 `data: {"error": ...}` 并以 `[DONE]` 收尾；另无 KV Cache 前缀复用。
+`n > 1` 的候选由唯一推理线程串行生成，耗时约为单候选的 n 倍；「停止」只对流式有效，
+非流式请求点停止只是放弃等待，服务端会跑完本次（≤ `--timeout`）。
 
-自测：`python test/test_server.py`（35 条用例：真档形状交叉校验、7 类客户端错误、
+自测：`python test/test_server.py`（52 条用例：真档形状交叉校验、7 类客户端错误、
 并发 4、500/504、流式与断连取消）；实跑留痕见 `test/output-server.txt`。
 
 ### 8. 命令行生成器（Task 7）
