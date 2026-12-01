@@ -1388,9 +1388,15 @@ Run: `git add cli.py test/test_cli.py test/output-cli.txt test/output-regression
 
 - [x] **S5 回归与文档**：全仓 20 套 `fail=0`；README 字段表/错误表/已知限制与本节同步
 
+- [x] **S6 成篇收笔（2026-12-01，修残句）**：`_STYLE_HALF_LINES` + `_poem_target_of`；有诗体时引擎按
+  半句数（绝句 4 / 律诗 8）数到最后一个句号即停，`max_tokens` 只作上限；起句已成篇则顺延下一篇；
+  无诗体仍按预算停（不臆测成篇边界），页面自由默认预算提到 64、预设留 8 token 余量
+  - 用例：`test_poem_target_of` / `test_engine_stops_at_poem_complete`
+
 #### 8.4 已知限制（新增）
 - `n > 1` 串行生成，耗时 ≈ n 倍；「停止」仅流式有效，非流式只放弃等待（见 §6.4-7）。
 - 选优打分只看句长/押韵/平仄，不含对仗（与 `score_candidate` 口径一致，对仗属评估侧指标）。
+- 无诗体时无法判定「成篇」终点，仍按 `max_tokens` 停；要保证整首完整请选诗体预设。
 
 ---
 

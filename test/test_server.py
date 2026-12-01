@@ -36,12 +36,16 @@ class _StubModel:
         if self.boom_at == self.calls:
             raise RuntimeError("桩模型故意失败")
         picked = self.gen_ids[:max_new_tokens]
+        out_ids = []
         for t in picked:
+            if should_stop is not None and should_stop():   # 与 GPT.generate 一致：每步采样前问停
+                break
+            out_ids.append(int(t))
             if on_token is not None:
                 on_token(int(t))
             if self.delay:
                 time.sleep(self.delay)
-        return np.concatenate([idx, np.asarray([picked], dtype=idx.dtype)], axis=1)
+        return np.concatenate([idx, np.asarray([out_ids], dtype=idx.dtype)], axis=1)
 
     def forward(self, idx):
         """打分用的前向桩：均匀 logits（全 0）→ 平均对数似然恒为 -log(32)。"""
@@ -164,7 +168,7 @@ def test_engine_survives_error():
     print("Engine survives error PASS", type(r1.error).__name__)
 
 def test_engine_cancelled():
-    """cancelled=True：on_token 一次不调，但结果仍完整回填（不丢请求）"""
+    """cancelled=True：取消即停，on_token 一次不调，结果为空但请求仍回填完成（不丢请求）"""
     eng = InferenceEngine(_StubModel(gen_ids=(1, 2, 3, 4)), _ITOS, ctx_len=_CTX)
     eng.start()
     try:
@@ -174,7 +178,7 @@ def test_engine_cancelled():
         eng.submit(r)
         assert r.done.wait(5)
         assert seen == [], seen
-        assert r.result["text"] == "甲乙丙丁", r.result
+        assert r.result["text"] == "" and r.result["tokens"] == 0, r.result
     finally:
         eng.stop()
     print("Engine cancelled PASS", len(seen))
@@ -511,6 +515,33 @@ def test_engine_passes_should_stop():
     finally:
         srv.shutdown(); engine.stop(); srv.server_close()
     print("engine should_stop hook PASS")
+
+def test_poem_target_of():
+    """诗体 → 下一个成篇边界（半句数）：绝句 4、律诗 8，已成篇则写下首；无诗体返回 None"""
+    from server import _poem_target_of
+    assert _poem_target_of(None, 1) is None, "无诗体不得瞎猜成篇边界"
+    assert _poem_target_of("五绝", 0) == 4
+    assert _poem_target_of("五绝", 1) == 4
+    assert _poem_target_of("七绝", 3) == 4
+    assert _poem_target_of("五绝", 4) == 8        # 已成篇再续 → 下一首
+    assert _poem_target_of("五律", 2) == 8
+    assert _poem_target_of("七律", 8) == 16
+    print("poem target PASS")
+
+def test_engine_stops_at_poem_complete():
+    """成篇即停：五绝起句含 1 半句，再吐 3 个标点即满 4 半句收笔，不许多吐"""
+    m = _StubModel(gen_ids=[5, 5, 5, 5, 5])       # 5 = 「，」
+    itos = dict(_ITOS); itos.update({5: "，", 6: "。", 7: "\n"})
+    srv, engine, port = create_server(m, dict(_STOI), itos, ctx_len=32, port=0)
+    try:
+        st, raw = _http(port, "/v1/completions", _body(prompt="床前明月光，", style="五绝",
+                                                       max_tokens=5, enforce_meter=True))
+        assert st == 200, (st, raw)
+        d = json.loads(raw)
+        assert d["tokens"] == 3, d                # 1 + 3 = 4 半句，成篇即停
+    finally:
+        srv.shutdown(); engine.stop(); srv.server_close()
+    print("engine stop at poem complete PASS")
 
 def test_index_has_controls():
     """试玩页含停止/复制/继续/换一版，停止走 AbortController（真断连→服务端真停）"""
@@ -928,6 +959,8 @@ if __name__ == "__main__":
     test_candidate_key_prefers_fluent_over_rhyme_when_form_complete()
     test_server_bon_endpoint()
     test_engine_passes_should_stop()
+    test_poem_target_of()
+    test_engine_stops_at_poem_complete()
     test_index_has_controls()
     test_enforce_meter_wiring_holds_line_len()
     test_server_routes_and_non_stream()

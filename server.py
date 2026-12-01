@@ -33,6 +33,8 @@ ARCH = dict(d_model=256, n_head=8, n_layer=6, ctx_len=128)
 STYLES = tuple(tok[1:-1] for tok in train.SPECIAL_TOKENS)
 # 诗体 → 目标句长：句长约束按诗体锁死，不按起句末半句推断（杂言/不指定则沿用推断）
 _STYLE_LINE_LEN = {"五绝": 5, "五律": 5, "七绝": 7, "七律": 7}
+# 各诗体成篇所需「半句」数（一句 = 一逗或一句号结尾）：绝句 4 半句，律诗 8 半句
+_STYLE_HALF_LINES = {"五绝": 4, "七绝": 4, "五律": 8, "七律": 8}
 # 请求字段类型表；bool 单独处理（bool 是 int 的子类，混用会放过 True 当 max_tokens）
 _FIELD_TYPES = {
     "prompt": (str,),
@@ -130,16 +132,34 @@ class InferenceEngine:
                 req.done.set()
 
     def _generate_once(self, ids, p, req):
-        """跑一次生成，返回 (续写文本, 续写 token 数, 完整 idx)。"""
+        """跑一次生成，返回 (续写文本, 续写 token 数, 完整 idx)。
+
+        有诗体时按「半句数」成篇即停（绝句 4、律诗 8），预算只作上限，避免断在半句；
+        无诗体时不臆测成篇边界，沿用纯预算停止。
+        """
+        head = p.get("head") or p.get("prompt") or ""
+        done = head.count("，") + head.count("。")          # 起句已完成的半句数
+        target = _poem_target_of(p.get("style"), done)      # 下一个成篇边界；无诗体为 None
+        punct_ids = {i for i, c in self.itos.items() if c in "，。"} if target is not None else set()
+
         def cb(tok):
+            nonlocal done
+            if tok in punct_ids:
+                done += 1
             # 取消后不再回调：连接已断，写 socket 只会抛异常
-            if not req.cancelled:
+            if req.on_token is not None and not req.cancelled:
                 req.on_token(self.itos.get(tok, ""))
+
+        def stop():
+            if req.cancelled:
+                return True
+            return target is not None and done >= target
+
         out = self.model.generate(ids, p["max_tokens"], temperature=p["temperature"],
                                   top_k=p["top_k"], top_p=p["top_p"],
                                   logits_processor=p["logits_processor"],
-                                  on_token=cb if req.on_token is not None else None,
-                                  should_stop=lambda: req.cancelled)
+                                  on_token=cb,
+                                  should_stop=stop)
         new = as_numpy(out)[0, ids.shape[1]:]          # 只取续写部分（不含 prompt）
         text = "".join(self.itos.get(int(t), "") for t in new)
         return text, int(len(new)), out
@@ -362,6 +382,18 @@ def _compose_processors(*procs):
     return pipeline
 
 
+def _poem_target_of(style, done_half_lines):
+    """返回「下一个成篇边界」所需的半句数；无诗体返回 None。
+
+    绝句成篇 4 半句、律诗 8 半句；起句若已满一篇，则目标顺延到下一篇（便于「继续写」）。
+    半句按起句里的逗号/句号计，与 meter 的断句口径一致。
+    """
+    unit = _STYLE_HALF_LINES.get(style)
+    if unit is None:
+        return None
+    return (done_half_lines // unit + 1) * unit
+
+
 def _pattern_len_of(style):
     """诗体 → 目标句长（5/7）；杂言与不指定返回 None（沿用格律工具的推断）。"""
     return _STYLE_LINE_LEN.get(style)
@@ -496,7 +528,7 @@ _INDEX_HTML = r"""<!doctype html>
     <button class="chip" data-style="七绝" data-max="34">七绝</button>
     <button class="chip" data-style="五律" data-max="52">五律</button>
     <button class="chip" data-style="七律" data-max="68">七律</button>
-    <button class="chip" data-style="" data-max="40">自由</button>
+    <button class="chip" data-style="" data-max="64">自由</button>
   </div>
   <textarea id="p">床前明月光</textarea>
   <div class="row">
@@ -506,7 +538,7 @@ _INDEX_HTML = r"""<!doctype html>
         <option>五律</option><option>七律</option><option>杂言</option>
       </select>
     </label>
-    <label>续写 <input id="n" type="number" value="40" min="1" max="120"></label>
+    <label>续写 <input id="n" type="number" value="64" min="1" max="120"></label>
     <label>温度 <input id="t" type="range" min="0.1" max="1.5" step="0.1" value="0.8"><span id="tv">0.8</span></label>
     <label>重复惩罚 <input id="rp" type="range" min="1" max="1.5" step="0.05" value="1.1"><span id="rpv">1.1</span></label>
     <label><input id="m" type="checkbox"> 句长约束</label>
@@ -550,7 +582,7 @@ document.querySelectorAll('#presets button').forEach(b => b.addEventListener('cl
   const st = b.dataset.style;
   $('s').value = st;                           // 诗体一并锁句长与标签
   const start = $('p').value.replace(/<[^>]*>/g, '');
-  $('n').value = st ? Math.max(1, FULL_LEN[st] - [...start].length) : 40;
+  $('n').value = st ? Math.max(1, FULL_LEN[st] - [...start].length + 8) : 64;  // +8 余量，配合服务端成篇收笔
   if (st) $('m').checked = true;               // 有诗体即默认开句长约束
 }));
 

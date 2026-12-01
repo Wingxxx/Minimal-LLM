@@ -300,6 +300,8 @@ python server.py --model model-gelv-m3.npz --host 127.0.0.1 --port 8000
 
 启动后**直接用浏览器打开 <http://127.0.0.1:8000/>** 即为试玩页（无需 ConEmu/curl）：
 点「五绝/七绝/五律/七律」一键预设（自动带诗体标签、句长约束与续写长度），或填起句自选诗体。
+指定诗体后按成篇半句数（绝句 4 / 律诗 8）**自动收笔**，续写长度只作安全上限，不会再断在半句；
+自由续写默认 64 个 token。
 「选优8版」跑八版：先筛结构完整（句长满），再按语言通顺度（模型 logprob）取最佳，
 专治「格律工整但文字堆砌」；「换一版」轮换已生成候选，「停止」真断连（服务端同步停算力），
 「复制」取整首，「继续」以当前整首为新起句接力写下一联。
@@ -325,7 +327,7 @@ python server.py --model model-gelv-m3.npz --host 127.0.0.1 --port 8000
 | --- | --- | --- | --- |
 | `prompt` | str | 必填 | 起句；分词后为空即报错，不做兜底 |
 | `style` | str | 无 | `五绝`/`七绝`/`五律`/`七律`/`杂言`；给出时在 prompt 前拼对应 `<诗体>` token |
-| `max_tokens` | int | 32 | 续写 token 数；须满足 `prompt_tokens + max_tokens ≤ ctx_len(128)` |
+| `max_tokens` | int | 32 | 续写 token 上限；指定诗体时按成篇半句数（绝 4 / 律 8）提前收笔，预算只防失控；须满足 `prompt_tokens + max_tokens ≤ ctx_len(128)` |
 | `temperature` | float | 0.8 | 必须 > 0 |
 | `top_k` | int | 20 | ≤ 0 或 null 视为不启用 |
 | `top_p` | float | null | null 视为不启用 |
